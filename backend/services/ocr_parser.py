@@ -92,7 +92,7 @@ def process_bank_statement(image_path: str) -> list[dict]:
 import json
 import google.generativeai as genai
 
-genai.configure(api_key="AIzaSyCbQnl49PmsMrKaZrNxWAPPb608wNsMY_s")
+genai.configure(api_key="GOOGLE_API_KEY")
 gemini_model = genai.GenerativeModel('gemini-2.5-flash')
 
 def parse_with_gemini(raw_text: str) -> list[dict]:
