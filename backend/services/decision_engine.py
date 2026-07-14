@@ -9,6 +9,18 @@ from datetime import date
 from services.obligation_scorer import score_payable
 from services.days_to_zero import calculate_days_to_zero
 
+# ── Decision thresholds ─────────────────────────────────────────────────────
+# Minimum runway (in days) that must remain AFTER paying a bill for us to
+# recommend paying it now. Paying that would drop runway below this is deferred.
+MIN_SAFE_RUNWAY_DAYS = 2
+# For a bill we can't fully afford, only suggest a partial payment if it's at
+# least this important (obligation score) and we can cover this fraction of it.
+PARTIAL_MIN_SCORE = 50
+PARTIAL_PAYMENT_FRACTION = 0.5
+# A bill is a "cancel" candidate only if it's this flexible AND barely matters.
+CANCEL_MIN_FLEXIBILITY = 70
+CANCEL_MAX_OPERATIONAL_IMPORTANCE = 20
+
 
 def generate_recommendations(
     payables: list,
@@ -16,6 +28,7 @@ def generate_recommendations(
     daily_expenses: list,
     current_cash: float,
     daily_burn: float,
+    reasoning_provider=None,
 ) -> list[dict]:
     """
     Full decision engine pipeline:
@@ -23,7 +36,13 @@ def generate_recommendations(
     2. Simulate payment feasibility
     3. Generate recommendations
     4. Add non-payment actions
-    5. Attach deterministic reasoning
+    5. Attach reasoning (deterministic template, optionally LLM-enriched)
+
+    `reasoning_provider` is an optional callable(context: dict) -> str used to
+    enrich the reasoning text (e.g. via an LLM). It is injected by the caller so
+    this function stays pure and unit-testable — with no provider it uses fast,
+    deterministic template reasoning. The template is always passed as
+    `fallback_reasoning` in the context so the provider can degrade gracefully.
 
     Returns list of action item dicts.
     """
@@ -46,6 +65,7 @@ def generate_recommendations(
     # Step 2 & 3: Simulate feasibility and generate recommendations
     actions = []
     simulated_cash = current_cash
+    actioned_ids = set()  # payables already "spent" earlier in this loop
 
     for payable, score_info in scored:
         days_until_due = (payable.due_date - today).days
@@ -56,16 +76,22 @@ def generate_recommendations(
 
         # Determine recommendation
         if simulated_cash >= payable.amount:
-            # Simulate: if we pay this, what happens to DTZ?
+            # Simulate: if we pay this, what happens to DTZ? Exclude both the
+            # current payable and any already-actioned ones — their outflow is
+            # already reflected in `simulated_cash`, so re-including them here
+            # would double-count and understate the projected runway.
             remaining_payables = [
-                p for p, _ in scored if p.id != payable.id and p.status != "paid"
+                p for p, _ in scored
+                if p.id != payable.id
+                and p.status != "paid"
+                and p.id not in actioned_ids
             ]
             sim_cash = simulated_cash - payable.amount
             sim_dtz, _, _ = calculate_days_to_zero(
                 sim_cash, remaining_payables, receivables, daily_burn
             )
 
-            if sim_dtz < 2:
+            if sim_dtz < MIN_SAFE_RUNWAY_DAYS:
                 recommendation = "delay"
                 reasoning = (
                     f"Cash insufficient. Acting now drops runway to {sim_dtz} days. "
@@ -75,13 +101,21 @@ def generate_recommendations(
                 recommendation = "action_needed"
                 reasoning = _build_action_reasoning(payable, days_until_due)
                 simulated_cash -= payable.amount
-        elif score_info["obligation_score"] >= 50 and simulated_cash >= payable.amount * 0.5:
+                actioned_ids.add(payable.id)
+        elif (
+            score_info["obligation_score"] >= PARTIAL_MIN_SCORE
+            and simulated_cash >= payable.amount * PARTIAL_PAYMENT_FRACTION
+        ):
             recommendation = "negotiate_partial"
+            partial_amount = payable.amount * PARTIAL_PAYMENT_FRACTION
             reasoning = (
                 f"High priority but insufficient cash for full payment. "
-                f"Consider 50% payment of ₹{payable.amount / 2:,.0f} to maintain relationship."
+                f"Consider {PARTIAL_PAYMENT_FRACTION:.0%} payment of ₹{partial_amount:,.0f} to maintain relationship."
             )
-        elif payable.flexibility >= 70 and payable.operational_importance < 20:
+            # A partial payment still spends cash — draw it down so later
+            # obligations see the reduced wallet.
+            simulated_cash -= partial_amount
+        elif payable.flexibility >= CANCEL_MIN_FLEXIBILITY and payable.operational_importance < CANCEL_MAX_OPERATIONAL_IMPORTANCE:
             recommendation = "cancel"
             reasoning = (
                 f"Low priority. ₹{payable.amount:,.0f}/month can be redirected to critical expenses."
@@ -92,6 +126,19 @@ def generate_recommendations(
                 f"Insufficient cash (₹{simulated_cash:,.0f} available vs ₹{payable.amount:,.0f} needed). "
                 f"Delay until cash position improves."
             )
+
+        # Optional LLM enrichment. The deterministic `reasoning` above is always
+        # the fallback, so the engine works fully with no provider / no API key.
+        if reasoning_provider is not None:
+            reasoning = reasoning_provider({
+                "recommendation": recommendation,
+                "payable_name": payable.name,
+                "amount": payable.amount,
+                "due_date": payable.due_date,
+                "cash": simulated_cash,
+                "dtz": baseline_dtz,  # runway before any of these actions
+                "fallback_reasoning": reasoning,
+            })
 
         actions.append({
             "id": payable.id,

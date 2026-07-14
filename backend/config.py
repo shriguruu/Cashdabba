@@ -11,6 +11,15 @@ JWT_EXPIRY_MINUTES = int(os.getenv("JWT_EXPIRY_MINUTES", "1440"))
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
+# Per-action LLM reasoning makes one Gemini call per action, so it is opt-in.
+# Enable only with a real key configured; otherwise the engine uses fast,
+# deterministic template reasoning (the default).
+LLM_ACTION_REASONING = os.getenv("LLM_ACTION_REASONING", "false").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+
 TESSERACT_CMD = os.getenv("TESSERACT_CMD", "/usr/bin/tesseract")
 
 RSS_FEED_URLS = os.getenv(

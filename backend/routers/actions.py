@@ -6,10 +6,12 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 
+from config import LLM_ACTION_REASONING
 from database.connection import get_db
 from database.models import User, Payable, Receivable, DailyExpense, Transaction, InsightCache
 from schemas.actions import ActionsResponse, ActionItem, ActionFactors, DelayRequest
 from services.decision_engine import generate_recommendations
+from services.llm_service import llm_service
 from utils.auth_utils import get_current_user
 
 router = APIRouter(prefix="/actions", tags=["actions"])
@@ -47,12 +49,21 @@ async def get_actions(
         .all()
     )
 
+    # Enrich reasoning via the LLM only when explicitly enabled (it costs one
+    # Gemini call per action). Otherwise the engine's deterministic templates
+    # are used. `generate_action_reasoning` already falls back to the template
+    # on any failure, so this degrades gracefully.
+    reasoning_provider = (
+        llm_service.generate_action_reasoning if LLM_ACTION_REASONING else None
+    )
+
     actions = generate_recommendations(
         payables=payables,
         receivables=receivables,
         daily_expenses=daily_expenses,
         current_cash=total_cash,
         daily_burn=daily_burn,
+        reasoning_provider=reasoning_provider,
     )
 
     total_pending = sum(

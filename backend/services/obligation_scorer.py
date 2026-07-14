@@ -3,7 +3,29 @@
 Weighted formula: urgency + penalty_risk + operational_importance + flexibility
 """
 
+import math
 from datetime import date
+
+# ── Urgency time-decay ──────────────────────────────────────────────────────
+# Urgency decays smoothly from 100 (overdue/due-today) toward a floor as the due
+# date moves further out: urgency = floor + (100 - floor) * exp(-rate * days).
+# Exponential (rather than a step ladder) keeps the curve monotonic and free of
+# cliffs, and exposes a single tunable knob (the decay rate).
+URGENCY_FLOOR = 30          # minimum urgency for far-future bills
+URGENCY_DECAY_RATE = 0.155  # per-day decay; ~74 at 3d, ~54 at 7d, ~38 at 14d
+
+# ── Obligation-score weights ────────────────────────────────────────────────
+# Weighted average of four 0..100 axes. The weights MUST sum to 1.0 so the
+# resulting score is itself bounded in 0..100 (which the priority cutoffs below
+# rely on). Tune these to change how much each axis influences prioritization.
+W_URGENCY = 0.30                 # how soon it's due (time pressure)
+W_PENALTY_RISK = 0.25            # cost of paying late (fees, legal, cutoff)
+W_OPERATIONAL_IMPORTANCE = 0.30  # does the kitchen stop without it
+W_FLEXIBILITY = 0.15            # how negotiable/deferrable it is (inverted below)
+
+# ── Priority label cutoffs on the 0..100 obligation score ───────────────────
+PRIORITY_HIGH_MIN = 80
+PRIORITY_MEDIUM_MIN = 50
 
 # Category defaults applied when user doesn't specify scores
 CATEGORY_DEFAULTS = {
@@ -17,23 +39,20 @@ CATEGORY_DEFAULTS = {
 
 
 def compute_urgency(due_date: date) -> int:
-    """Compute urgency score from due_date relative to today."""
+    """Urgency score (0..100) as a smooth exponential decay of days-until-due.
+
+    Overdue or due today → 100 (maximum). Further-out bills decay toward
+    URGENCY_FLOOR. Monotonic and cliff-free, unlike a step ladder.
+    """
     days_until_due = (due_date - date.today()).days
 
     if days_until_due <= 0:
-        return 100  # overdue
-    elif days_until_due <= 2:
-        return 90
-    elif days_until_due <= 3:
-        return 85
-    elif days_until_due <= 5:
-        return 70
-    elif days_until_due <= 7:
-        return 60
-    elif days_until_due <= 14:
-        return 40
-    else:
-        return 30
+        return 100  # overdue or due today → maximum urgency
+
+    urgency = URGENCY_FLOOR + (100 - URGENCY_FLOOR) * math.exp(
+        -URGENCY_DECAY_RATE * days_until_due
+    )
+    return round(urgency)
 
 
 def score_payable(payable) -> dict:
@@ -54,18 +73,20 @@ def score_payable(payable) -> dict:
     operational_importance = payable.operational_importance
     flexibility = payable.flexibility
 
+    # Flexibility is inverted: a highly flexible (easy-to-defer) bill should
+    # LOWER the score, so we feed in (100 - flexibility).
     obligation_score = (
-        (0.30 * urgency)
-        + (0.25 * penalty_risk)
-        + (0.30 * operational_importance)
-        + (0.15 * (100 - flexibility))
+        (W_URGENCY * urgency)
+        + (W_PENALTY_RISK * penalty_risk)
+        + (W_OPERATIONAL_IMPORTANCE * operational_importance)
+        + (W_FLEXIBILITY * (100 - flexibility))
     )
     obligation_score = round(obligation_score, 1)
 
     # Priority label
-    if obligation_score >= 80:
+    if obligation_score >= PRIORITY_HIGH_MIN:
         priority_label = "High"
-    elif obligation_score >= 50:
+    elif obligation_score >= PRIORITY_MEDIUM_MIN:
         priority_label = "Medium"
     else:
         priority_label = "Low"
